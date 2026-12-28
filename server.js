@@ -238,18 +238,23 @@ function normalizeWords(str) {
     return String(str || '')
         .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
         .toUpperCase()
-        .replace(/[^A-Z\s]/g, ' ')
+        .replace(/[^A-Z*\s]/g, ' ')
         .split(/\s+/)
-        .filter(w => w.length >= 3);
+        .filter(w => w.replace(/\*/g, '').length >= 3);
 }
 
-function namesMatch(a, b) {
-    const wa = normalizeWords(a);
-    const wb = normalizeWords(b);
-    if (wa.length === 0 || wb.length === 0) return false;
-    const setB = new Set(wb);
-    const common = wa.filter(w => setB.has(w));
-    return common.length >= 2 || (wa.length === 1 && common.length === 1);
+function namesMatch(parentName, senderName) {
+    const wp = normalizeWords(parentName).map(w => w.replace(/\*/g, ''));
+    const ws = normalizeWords(senderName);
+    if (wp.length === 0 || ws.length === 0) return false;
+    let matches = 0;
+    for (const rawS of ws) {
+        const cleanS = rawS.replace(/\*/g, '');
+        const isPrefix = rawS.includes('*');
+        const hit = wp.some(p => isPrefix ? p.startsWith(cleanS) : (p === cleanS || p.startsWith(cleanS)));
+        if (hit) matches++;
+    }
+    return matches >= 2 || (ws.length === 1 && matches === 1);
 }
 
 function parseYapeNotification(title = '', text = '') {
@@ -265,17 +270,20 @@ function parseYapeNotification(title = '', text = '') {
     const amount = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : null;
     const dniMatch = full.match(/\b(\d{8})\b/);
     const dniInMsg = dniMatch ? dniMatch[1] : '';
+    const secMatch = full.match(/seguridad\s*(?:es)?[:\s]+(\d{3,4})/i);
+    const securityCode = secMatch ? secMatch[1] : '';
 
     let senderName = '';
-    const m1 = full.match(/te yape[oó]\s+([A-Za-zÁÉÍÓÚÑáéíóúñ\s]+?)\s+(?:por\s+)?S\//i);
-    const m2 = full.match(/([A-Za-zÁÉÍÓÚÑáéíóúñ\s]+?)\s+te envi[oó]\s+S\//i);
-    if (m1) senderName = m1[1].trim();
-    else if (m2) senderName = m2[1].replace(/^Yape!\s*/i, '').trim();
+    const m1 = full.match(/te yape[oó]\s+([A-Za-zÁÉÍÓÚÑáéíóúñ*\s]+?)\s+(?:por\s+)?S\//i);
+    const m2 = full.match(/([A-Za-zÁÉÍÓÚÑáéíóúñ*\s]+?)\s+te envi[oó]\s+(?:un pago\s+por\s+)?S\//i);
+    if (m1) senderName = m1[1].replace(/^Confirmaci[oó]n de Pago\s*/i, '').trim();
+    else if (m2) senderName = m2[1].replace(/^Confirmaci[oó]n de Pago\s*/i, '').replace(/^Yape!\s*/i, '').trim();
 
     return {
         incoming: Boolean(amount && amount > 0),
         amount,
         dniInMsg,
+        securityCode,
         senderName,
         rawText: full
     };
@@ -332,6 +340,7 @@ app.post('/api/yape/webhook', async (req, res) => {
         const notifId = await ghAddDoc('yape_notifications', {
             amount: parsed.amount,
             dniInMsg: parsed.dniInMsg,
+            securityCode: parsed.securityCode || '',
             senderName: parsed.senderName,
             rawText: parsed.rawText,
             status: 'DISPONIBLE',
