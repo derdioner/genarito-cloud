@@ -149,6 +149,288 @@ app.get('/logs', (req, res) => {
     });
 });
 
+// ==========================================
+//   PUENTE AUTOMÁTICO YAPE (MATRÍCULA 2027)
+// ==========================================
+const GH_PROJECT_ID = 'gh20261';
+const GH_FS_BASE = `https://firestore.googleapis.com/v1/projects/${GH_PROJECT_ID}/databases/(default)/documents`;
+const YAPE_WEBHOOK_SECRET = process.env.YAPE_WEBHOOK_SECRET || 'GH2027_YAPE';
+
+app.use('/api/yape', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-yape-secret');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+    next();
+});
+
+function fromFsValue(v) {
+    if (!v) return null;
+    if ('stringValue' in v) return v.stringValue;
+    if ('integerValue' in v) return Number(v.integerValue);
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('booleanValue' in v) return v.booleanValue;
+    if ('timestampValue' in v) return v.timestampValue;
+    return null;
+}
+
+function toFsFields(obj) {
+    const fields = {};
+    for (const [k, val] of Object.entries(obj)) {
+        if (val === undefined || val === null) continue;
+        if (typeof val === 'number') fields[k] = Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+        else if (typeof val === 'boolean') fields[k] = { booleanValue: val };
+        else fields[k] = { stringValue: String(val) };
+    }
+    return fields;
+}
+
+async function ghRunQuery(collectionId, fieldPath, stringValue) {
+    const resp = await fetch(`${GH_FS_BASE}:runQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            structuredQuery: {
+                from: [{ collectionId }],
+                where: {
+                    fieldFilter: {
+                        field: { fieldPath },
+                        op: 'EQUAL',
+                        value: { stringValue }
+                    }
+                }
+            }
+        })
+    });
+    const rows = await resp.json();
+    if (!Array.isArray(rows)) return [];
+    return rows.filter(r => r.document).map(r => {
+        const docId = r.document.name.split('/').pop();
+        const data = {};
+        for (const [k, v] of Object.entries(r.document.fields || {})) {
+            data[k] = fromFsValue(v);
+        }
+        return { docId, ...data };
+    });
+}
+
+async function ghAddDoc(collectionId, dataObj) {
+    const resp = await fetch(`${GH_FS_BASE}/${collectionId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: toFsFields(dataObj) })
+    });
+    const doc = await resp.json();
+    return doc?.name ? doc.name.split('/').pop() : null;
+}
+
+async function ghPatchDoc(collectionId, docId, dataObj) {
+    const keys = Object.keys(dataObj);
+    const mask = keys.map(k => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&');
+    await fetch(`${GH_FS_BASE}/${collectionId}/${docId}?${mask}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: toFsFields(dataObj) })
+    });
+}
+
+function normalizeWords(str) {
+    return String(str || '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .replace(/[^A-Z\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3);
+}
+
+function namesMatch(a, b) {
+    const wa = normalizeWords(a);
+    const wb = normalizeWords(b);
+    if (wa.length === 0 || wb.length === 0) return false;
+    const setB = new Set(wb);
+    const common = wa.filter(w => setB.has(w));
+    return common.length >= 2 || (wa.length === 1 && common.length === 1);
+}
+
+function parseYapeNotification(title = '', text = '') {
+    const full = `${title} ${text}`.replace(/\s+/g, ' ').trim();
+    const lower = full.toLowerCase();
+
+    // Ignorar pagos salientes ("Yapeaste...")
+    if (lower.includes('yapeaste') || lower.includes('enviaste')) {
+        return { incoming: false };
+    }
+
+    const amountMatch = full.match(/S\/\.?\s*(\d+(?:[.,]\d{1,2})?)/i);
+    const amount = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : null;
+    const dniMatch = full.match(/\b(\d{8})\b/);
+    const dniInMsg = dniMatch ? dniMatch[1] : '';
+
+    let senderName = '';
+    const m1 = full.match(/te yape[oó]\s+([A-Za-zÁÉÍÓÚÑáéíóúñ\s]+?)\s+(?:por\s+)?S\//i);
+    const m2 = full.match(/([A-Za-zÁÉÍÓÚÑáéíóúñ\s]+?)\s+te envi[oó]\s+S\//i);
+    if (m1) senderName = m1[1].trim();
+    else if (m2) senderName = m2[1].replace(/^Yape!\s*/i, '').trim();
+
+    return {
+        incoming: Boolean(amount && amount > 0),
+        amount,
+        dniInMsg,
+        senderName,
+        rawText: full
+    };
+}
+
+async function aprobarTicketAutomatico(ticketCode, siblings, yapeNotifDocId) {
+    for (const sib of siblings) {
+        await ghPatchDoc('enrollments_2027', sib.docId, {
+            paymentStatus: 'PAGADO',
+            validatedByName: 'YAPE AUTOMÁTICO'
+        });
+        await ghPatchDoc('students', sib.dni, {
+            id: sib.dni,
+            n: sib.name,
+            level: sib.level || 'SECUNDARIA',
+            g: String(sib.grade || '1'),
+            s: sib.section || 'A',
+            parentDNI: sib.parentDNI || '',
+            parentName: sib.parentName || '',
+            parentPhone: sib.parentPhone || '',
+            enrolledYear: '2027'
+        });
+    }
+
+    if (yapeNotifDocId) {
+        await ghPatchDoc('yape_notifications', yapeNotifDocId, {
+            status: 'USADO',
+            matchedTicket: ticketCode,
+            matchedAt: new Date().toISOString()
+        });
+    }
+
+    const first = siblings[0];
+    if (first && /^9\d{8}$/.test(String(first.parentPhone || ''))) {
+        const listStr = siblings.map(s => `${s.name} (${s.level} ${s.grade} "${s.section}")`).join(', ');
+        const msg = `*I.E.E. GENARO HERRERA - RATIFICACIÓN APROBADA 2027 ✅*\nTicket: *${ticketCode}*\nApoderado: ${first.parentName}\nEstudiantes: ${listStr}\nPago APAFA: *S/ ${Number(first.familyApafaTotal || 40).toFixed(2)} VALIDADO AUTOMÁTICAMENTE*\n\n¡Gracias! Su ratificación 2027 ha sido confirmada.`;
+        await enviarWhatsAppMigo(first.parentPhone, msg).catch(() => {});
+    }
+}
+
+app.post('/api/yape/webhook', async (req, res) => {
+    try {
+        const secret = req.headers['x-yape-secret'] || req.body?.secret || '';
+        if (secret !== YAPE_WEBHOOK_SECRET) {
+            return res.status(401).json({ ok: false, error: 'Secret inválido' });
+        }
+
+        const { title = '', text = '' } = req.body || {};
+        const parsed = parseYapeNotification(title, text);
+        if (!parsed.incoming) {
+            return res.json({ ok: true, ignored: true, reason: 'No es abono entrante' });
+        }
+
+        const notifId = await ghAddDoc('yape_notifications', {
+            amount: parsed.amount,
+            dniInMsg: parsed.dniInMsg,
+            senderName: parsed.senderName,
+            rawText: parsed.rawText,
+            status: 'DISPONIBLE',
+            createdAt: new Date().toISOString()
+        });
+
+        // Buscar solicitudes pendientes en enrollments_2027
+        const pendingDocs = await ghRunQuery('enrollments_2027', 'paymentStatus', 'PENDIENTE_VALIDACION');
+        const byTicket = new Map();
+        for (const d of pendingDocs) {
+            const key = d.ticketCode || d.docId;
+            if (!byTicket.has(key)) byTicket.set(key, []);
+            byTicket.get(key).push(d);
+        }
+
+        for (const [ticketCode, siblings] of byTicket.entries()) {
+            const first = siblings[0];
+            const expectedAmount = Number(first.familyApafaTotal ?? 40);
+            if (Math.abs(expectedAmount - parsed.amount) > 0.01) continue;
+
+            const studentDnis = siblings.map(s => String(s.dni));
+            const dniMatches = parsed.dniInMsg && (parsed.dniInMsg === String(first.parentDNI) || studentDnis.includes(parsed.dniInMsg));
+            const nameMatches = namesMatch(first.parentName, parsed.senderName);
+
+            if (dniMatches || nameMatches) {
+                await aprobarTicketAutomatico(ticketCode, siblings, notifId);
+                return res.json({ ok: true, approved: true, ticketCode, notifId });
+            }
+        }
+
+        return res.json({ ok: true, approved: false, storedNotifId: notifId });
+    } catch (e) {
+        console.error('Error /api/yape/webhook:', e);
+        return res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
+app.post('/api/yape/claim', async (req, res) => {
+    try {
+        const { ticketCode, parentDNI, parentName, studentDNIs = [], expectedAmount = 40 } = req.body || {};
+        if (!ticketCode) return res.status(400).json({ ok: false, error: 'ticketCode requerido' });
+
+        const available = await ghRunQuery('yape_notifications', 'status', 'DISPONIBLE');
+        const match = available.find(n => {
+            if (Math.abs(Number(n.amount) - Number(expectedAmount)) > 0.01) return false;
+            const dniOk = n.dniInMsg && (n.dniInMsg === String(parentDNI) || studentDNIs.includes(n.dniInMsg));
+            const nameOk = namesMatch(parentName, n.senderName);
+            return dniOk || nameOk;
+        });
+
+        if (!match) {
+            return res.json({ ok: true, approved: false });
+        }
+
+        const siblings = await ghRunQuery('enrollments_2027', 'ticketCode', ticketCode);
+        if (siblings.length === 0) {
+            return res.json({ ok: true, approved: false });
+        }
+
+        await aprobarTicketAutomatico(ticketCode, siblings, match.docId);
+        return res.json({ ok: true, approved: true, ticketCode });
+    } catch (e) {
+        console.error('Error /api/yape/claim:', e);
+        return res.status(500).json({ ok: false, approved: false, error: e.message });
+    }
+});
+
+app.post('/api/yape/analyze-voucher', async (req, res) => {
+    try {
+        const { imageBase64, mimeType } = req.body || {};
+        if (!imageBase64 || !GEMINI_API_KEY) {
+            return res.json({ ok: true, aiAvailable: false, parsed: null });
+        }
+
+        const prompt = `Analiza esta captura de pago de Perú (Yape, Plin o transferencia). Responde SOLO JSON válido:
+{"isPaymentVoucher":true/false,"app":"YAPE"|"PLIN"|"TRANSFERENCIA"|"OTRO","amount":numero o null,"recipientName":string o null,"senderName":string o null,"operationNumber":string o null,"dateTimeText":string o null,"confidence":"ALTA"|"MEDIA"|"BAJA","notes":string}`;
+
+        const resp = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: mimeType || 'image/jpeg', data: imageBase64 } }] }],
+                    generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+                })
+            }
+        );
+
+        if (!resp.ok) return res.json({ ok: true, aiAvailable: false, parsed: null });
+        const data = await resp.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const parsed = JSON.parse(rawText.replace(/```json\s*|\s*```/g, '').trim());
+        return res.json({ ok: true, aiAvailable: true, parsed });
+    } catch (e) {
+        return res.json({ ok: true, aiAvailable: false, parsed: null });
+    }
+});
+
 // Función auxiliar para responder 200 OK en entornos Serverless y VPS
 function sendOk(res, msg = 'ok') {
     if (!res.headersSent) {
