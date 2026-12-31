@@ -1087,10 +1087,11 @@ async function handleWebhook(req, res) {
                 
                 REGLAS CRÍTICAS DE PRECISIÓN:
                 1. Ya NO se brindan consultas de tutores, horarios ni docentes de aula por cierre de año escolar.
-                2. Si te preguntan por "Certificados de Estudios", debes responder SIEMPRE preguntando: "¿De qué años necesitas el certificado?".
-                3. Responde de forma cordial, paciente e inteligente. Tienes historial de conversación.
-                4. Si el usuario quiere JUSTIFICAR una falta, consultar ASISTENCIA, o consultar SITUACIÓN FINAL / RECUPERACIÓN / TERCIO SUPERIOR 2026, indícale que escriba *menú* para seleccionar la opción correspondiente.
-                5. FALLBACK: Si no sabes algo no listado, responde EXACTAMENTE: "No tengo esa información, pero daré aviso a mis colaboradores para su implementación."
+                2. Si te preguntan por "Certificados de Estudios", debes responder SIEMPRE preguntando: "¿De qué años necesitas el certificado?" (y si es del rango 1986 al 2010 de S/ 30.00, especificar que se tienen que escanear las actas para enviar a la UGEL para su revisión).
+                3. Si te preguntan por "APAFA" o pago de APAFA, indicar que por el momento es S/ 30.00 y que este domingo 03 de enero habrá reunión de APAFA para definir si se cambia a S/ 40.00 o se mantiene en S/ 30.00.
+                4. Responde de forma cordial, paciente e inteligente. Tienes historial de conversación.
+                5. Si el usuario quiere JUSTIFICAR una falta, consultar ASISTENCIA, o consultar SITUACIÓN FINAL / RECUPERACIÓN / TERCIO SUPERIOR 2026, indícale que escriba *menú* para seleccionar la opción correspondiente.
+                6. FALLBACK: Si no sabes algo no listado, responde EXACTAMENTE: "No tengo esa información, pero daré aviso a mis colaboradores para su implementación."
                 
                 HISTORIAL RECIENTE DE LA CONVERSACIÓN:
                 ${session.chatHistory || "No hay mensajes anteriores."}
