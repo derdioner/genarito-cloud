@@ -718,6 +718,18 @@ async function validarDniApoderadoReniec(dni) {
     return { ok: false, isStudent: false };
 }
 
+function appendChatHistory(currentHistory, userMsg, botMsg) {
+    let next = (currentHistory || '') + `\nUsuario: ${userMsg}\nBot: ${botMsg}\n`;
+    if (next.length > 1500) next = next.substring(next.length - 1500);
+    return next;
+}
+
+function formatParentDisplayName(fullName) {
+    const clean = String(fullName || '').trim();
+    if (!clean) return 'estimado(a) apoderado(a)';
+    return clean;
+}
+
 function normalizePhone9(phone) {
     const digits = String(phone || '').replace(/\D/g, '');
     return digits.length >= 9 ? digits.slice(-9) : digits;
@@ -980,10 +992,39 @@ async function handleWebhook(req, res) {
         if (session.state === 'VERIFIED') {
             await refreshCacheIfNeeded();
 
+            const parentDisplay = formatParentDisplayName(session.parentName || session.name);
+            const cleanInput = input.replace(/[¡!¿?.,;:]/g, '').trim();
+
             const saludos = ['hola', 'buenos dias', 'buenos días', 'buenas', 'que tal', 'qué tal', 'buenas tardes', 'buenas noches', 'genarito', 'buen dia', 'buen día', 'ayuda', 'inicio', 'menu', 'menú', 'opciones'];
-            if (saludos.includes(input)) {
-                await enviarMenuPrincipalMigo(fromPhone, `¡Hola de nuevo, Sr(a). *${session.name || ''}*! ☀️\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. Selecciona una opción para continuar:`);
+            if (saludos.includes(cleanInput)) {
+                await enviarMenuPrincipalMigo(fromPhone, `¡Hola de nuevo, Sr(a). *${parentDisplay}*! ☀️\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. Selecciona una opción para continuar:`);
                 return sendOk(res, 'saludo ok');
+            }
+
+            // Despedidas y agradecimientos naturales (no reiniciar con "Hola")
+            const isFarewellOrThanks = /\b(gracias|muchas gracias|mil gracias|agradezco|agradecida|agradecido|adios|adiós|chao|chau|hasta luego|hasta pronto|nos vemos|eso es todo|seria todo|sería todo|bendiciones|que tenga buen dia|que tenga buen día|igualmente)\b/i.test(cleanInput);
+            const isShortAck = ['ok', 'okay', 'oky', 'entendido', 'perfecto', 'listo', 'ya', 'bien', 'vale', 'de acuerdo', 'genial', 'excelente', 'esta bien', 'está bien'].includes(cleanInput);
+
+            if (isFarewellOrThanks) {
+                const byeMsg = `¡De nada, Sr(a). *${parentDisplay}*! 😊 Ha sido un gusto atenderle. Que tenga un excelente día y muchas bendiciones para usted y su familia. 🛡️\n\nSi más adelante necesita realizar otra consulta, solo escríbame por aquí. ¡Hasta pronto!`;
+                await sessionRef.set({
+                    chatHistory: appendChatHistory(session.chatHistory, rawText, byeMsg),
+                    lastActiveDate: todayDateStr,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                }, { merge: true });
+                await enviarWhatsAppMigo(fromPhone, byeMsg);
+                return sendOk(res, 'farewell responded');
+            }
+
+            if (isShortAck) {
+                const ackMsg = `¡Perfecto, Sr(a). *${parentDisplay}*! 👍 Quedo atento por si necesita consultar algo más (o puede escribir *menú* para ver las opciones).`;
+                await sessionRef.set({
+                    chatHistory: appendChatHistory(session.chatHistory, rawText, ackMsg),
+                    lastActiveDate: todayDateStr,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                }, { merge: true });
+                await enviarWhatsAppMigo(fromPhone, ackMsg);
+                return sendOk(res, 'short ack responded');
             }
 
             const optClean = rawText.trim().toLowerCase();
@@ -1048,60 +1089,76 @@ async function handleWebhook(req, res) {
 
             // Consulta con Gemini AI
             let responseAI = "";
+            const studentContext = session.targetStudentName
+                ? `ÚLTIMO ESTUDIANTE CONSULTADO EN ESTA SESIÓN: ${session.targetStudentName} (DNI ${session.targetStudentDni || ''}, ${session.targetStudentGrade || ''} "${session.targetStudentSection || ''}").`
+                : 'Aún no ha consultado un estudiante específico en este turno.';
+
             const prompt = `
                 Eres *Genarito*, el Asistente Virtual oficial de la I.E.E. Genaro Herrera (IEE G.H.).
-                Tu objetivo es ayudar a padres y alumnos con trámites, asistencia, justificaciones, situación final, recuperación y Tercio Superior 2026.
-                ESTÁS HABLANDO CON: ${session.name} (DNI ${session.dni}).
-                
+                Estás conversando por WhatsApp con el padre/apoderado: *${parentDisplay}* (DNI ${session.parentDni || session.dni}).
+                ${studentContext}
+
                 CONOCIMIENTO DISPONIBLE:
                 ${aiMemoryCache.compiledContext}
-                
+
+                PERSONALIDAD Y RITMO DE CONVERSACIÓN (MUY IMPORTANTE):
+                - Habla como un asistente humano amable, cálido, respetuoso y natural de un colegio peruano.
+                - Sigue el hilo natural de la conversación leyendo el HISTORIAL RECIENTE.
+                - NO vuelvas a decir "Hola" ni te presentes de nuevo si ya están conversando.
+                - Si el usuario se despide, agradece, dice "ok/listo" o cierra el tema, despídete o confirma con calidez y brevedad sin reiniciar la charla ni pedirle que empiece de nuevo.
+                - Sé conciso y claro (estilo WhatsApp, sin textos robóticos ni repetitivos).
+
                 REGLAS CRÍTICAS DE PRECISIÓN:
                 1. Ya NO se brindan consultas de tutores, horarios ni docentes de aula por cierre de año escolar.
                 2. Si te preguntan por "Certificados de Estudios", debes responder SIEMPRE preguntando: "¿De qué años necesitas el certificado?" (y si es del rango 1986 al 2010 de S/ 30.00, especificar que se tienen que escanear las actas para enviar a la UGEL para su revisión).
                 3. Si te preguntan por "APAFA" o pago de APAFA, indicar que por el momento es S/ 30.00 y que este domingo 03 de enero habrá reunión de APAFA para definir si se cambia a S/ 40.00 o se mantiene en S/ 30.00.
-                4. Responde de forma cordial, paciente e inteligente. Tienes historial de conversación.
-                5. Si el usuario quiere JUSTIFICAR una falta, consultar ASISTENCIA, o consultar SITUACIÓN FINAL / RECUPERACIÓN / TERCIO SUPERIOR 2026, indícale que escriba *menú* para seleccionar la opción correspondiente.
-                6. FALLBACK: Si no sabes algo no listado, responde EXACTAMENTE: "No tengo esa información, pero daré aviso a mis colaboradores para su implementación."
-                
+                4. Si el usuario quiere consultar SITUACIÓN FINAL, RECUPERACIÓN, TERCIO SUPERIOR 2026 o TARIFARIO, invítalo amablemente a escribir *menú* (o el nombre de la consulta) para abrir el flujo oficial.
+                5. FALLBACK: Si pregunta un dato institucional específico que no está en el conocimiento disponible, responde con amabilidad: "No tengo esa información exacta en este momento, pero daré aviso a mis colaboradores para su confirmación."
+
                 HISTORIAL RECIENTE DE LA CONVERSACIÓN:
                 ${session.chatHistory || "No hay mensajes anteriores."}
-                
-                PREGUNTA DEL USUARIO: ${rawText}
+
+                MENSAJE ACTUAL DEL APODERADO: ${rawText}
             `;
 
             if (GEMINI_API_KEY && GEMINI_API_KEY.length > 10) {
-                try {
-                    console.log("📝 Consultando Gemini Flash...");
-                    const aiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            contents: [{ parts: [{ text: prompt }] }]
-                        })
-                    });
+                const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+                for (const modelName of geminiModels) {
+                    try {
+                        console.log(`📝 Consultando ${modelName}...`);
+                        const aiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                contents: [{ parts: [{ text: prompt }] }],
+                                generationConfig: { temperature: 0.5, maxOutputTokens: 400 }
+                            })
+                        });
 
-                    const aiData = await aiResponse.json();
-                    if (aiData.candidates && aiData.candidates[0] && aiData.candidates[0].content) {
-                        responseAI = aiData.candidates[0].content.parts[0].text;
-                    } else if (aiData.error) {
-                        console.error("❌ Error de Gemini API:", aiData.error);
+                        const aiData = await aiResponse.json();
+                        if (aiData.candidates && aiData.candidates[0] && aiData.candidates[0].content) {
+                            responseAI = aiData.candidates[0].content.parts[0].text;
+                            break;
+                        } else if (aiData.error) {
+                            console.error(`❌ Error de ${modelName}:`, aiData.error.message || aiData.error);
+                        }
+                    } catch (aiErr) {
+                        console.error(`❌ Error fetch ${modelName}:`, aiErr.message);
                     }
-                } catch (aiErr) {
-                    console.error("❌ Error fetch Gemini:", aiErr.message);
                 }
+            } else {
+                console.warn("⚠️ GEMINI_API_KEY no configurada en variables de entorno.");
             }
 
-            // Fallback inteligente si no hay respuesta de Gemini: enviar menú seleccionable
+            // Fallback coherente si Gemini no respondió: no volver a decir "Hola" en medio de la charla
             if (!responseAI) {
-                await enviarMenuPrincipalMigo(fromPhone, `Hola, Sr(a). *${session.name || ''}*. Selecciona una opción para continuar:`);
+                await enviarMenuPrincipalMigo(fromPhone, `Entendido, Sr(a). *${parentDisplay}*. Para atenderle mejor, puede elegir una opción del menú o escribir su consulta:`);
                 return sendOk(res, 'fallback menu sent');
             }
 
-            let newHistory = (session.chatHistory || "") + `\nUsuario: ${rawText}\nBot: ${responseAI}\n`;
-            if (newHistory.length > 1500) newHistory = newHistory.substring(newHistory.length - 1500);
+            const newHistory = appendChatHistory(session.chatHistory, rawText, responseAI);
 
-            await sessionRef.set({ 
+            await sessionRef.set({
                 chatHistory: newHistory,
                 lastActiveDate: todayDateStr,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
@@ -1393,6 +1450,11 @@ async function handleWebhook(req, res) {
                     targetStudentName: studentTarget.studentName,
                     targetStudentGrade: studentTarget.grade,
                     targetStudentSection: studentTarget.section,
+                    chatHistory: appendChatHistory(
+                        session.chatHistory,
+                        `Consulta académica DNI ${studentTarget.dni}`,
+                        `Entregué reporte académico 2026 de ${studentTarget.studentName} (${studentTarget.grade} "${studentTarget.section}"): Situación=${studentTarget.closure ? studentTarget.closure.finalStatus : 'N/A'}, Tercio=${studentTarget.tercio ? 'Sí, puesto ' + studentTarget.tercio.rank : 'No'}.`
+                    ),
                     updatedAt: admin.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
 
