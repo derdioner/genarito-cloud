@@ -616,13 +616,24 @@ async function buscarEstudianteAcademico(rawInput) {
     let studentDoc = null;
 
     try {
-        // 1. Buscar en academic_closure_2026 por ID o studentCode
+        // 1. Buscar en academic_closure_2026 por ID, studentCode o campos dni/studentDni
         const cDoc = await db.collection('academic_closure_2026').doc(candidate).get();
         if (cDoc.exists) {
             closure = { id: cDoc.id, ...cDoc.data() };
-        } else if (candidate.length === 14) {
-            const cQ = await db.collection('academic_closure_2026').where('studentCode', '==', candidate).limit(1).get();
-            if (!cQ.empty) closure = { id: cQ.docs[0].id, ...cQ.docs[0].data() };
+        } else {
+            const cQueries = candidate.length === 14
+                ? [db.collection('academic_closure_2026').where('studentCode', '==', candidate).limit(1).get()]
+                : [
+                    db.collection('academic_closure_2026').where('dni', '==', candidate).limit(1).get(),
+                    db.collection('academic_closure_2026').where('studentDni', '==', candidate).limit(1).get()
+                ];
+            const cSnaps = await Promise.all(cQueries);
+            for (const snap of cSnaps) {
+                if (!snap.empty) {
+                    closure = { id: snap.docs[0].id, ...snap.docs[0].data() };
+                    break;
+                }
+            }
         }
 
         const resolvedDni = (closure && closure.dni) ? closure.dni : candidate;
@@ -669,6 +680,42 @@ async function buscarEstudianteAcademico(rawInput) {
         console.error('Error en buscarEstudianteAcademico:', e.message);
         return null;
     }
+}
+
+// Valida que el DNI pertenezca exclusivamente a un padre/apoderado en RENIEC y NO a un estudiante
+async function validarDniApoderadoReniec(dni) {
+    if (!dni || !/^\d{8}$/.test(dni)) {
+        return { ok: false, isStudent: false };
+    }
+
+    const [studentBD, studentAcad] = await Promise.all([
+        buscarEstudianteEnBD(dni),
+        buscarEstudianteAcademico(dni)
+    ]);
+
+    if (studentBD || studentAcad) {
+        console.log(`🚫 DNI ${dni} corresponde a un estudiante; rechazado como apoderado.`);
+        return { ok: false, isStudent: true };
+    }
+
+    try {
+        const dniRes = await fetch(`https://api.migo.pe/api/v2/dni/${dni}`, {
+            method: 'GET',
+            headers: {
+                'Authorization': `Bearer ${MIGO_DNI_TOKEN}`,
+                'Accept': 'application/json'
+            }
+        });
+        const dniData = await dniRes.json();
+        console.log("🔍 [API DNI RENIEC RESPUESTA]:", JSON.stringify(dniData));
+        if (dniData.success && dniData.nombre) {
+            return { ok: true, fullName: dniData.nombre };
+        }
+    } catch (apiErr) {
+        console.error("⚠️ Error consultando API Migo DNI:", apiErr.message);
+    }
+
+    return { ok: false, isStudent: false };
 }
 
 function normalizePhone9(phone) {
@@ -827,11 +874,14 @@ async function handleWebhook(req, res) {
         if (sessionDoc.exists && lastActiveDateStr && lastActiveDateStr !== todayDateStr) {
             console.log(`🌅 [NUEVO DÍA] Sesión expirada para ${fromPhone}. Día anterior: ${lastActiveDateStr}, Hoy: ${todayDateStr}`);
 
-            if (session.name && session.dni) {
+            if (session.name && session.dni && session.parentValidatedByReniec === true) {
                 session = {
                     state: 'VERIFIED',
                     phone: fromPhone,
                     dni: session.dni,
+                    parentDni: session.parentDni || session.dni,
+                    parentName: session.parentName || session.name,
+                    parentValidatedByReniec: true,
                     name: session.name,
                     chatHistory: '',
                     lastActiveDate: todayDateStr
@@ -840,6 +890,9 @@ async function handleWebhook(req, res) {
                 await sessionRef.set({
                     state: 'VERIFIED',
                     dni: session.dni,
+                    parentDni: session.parentDni,
+                    parentName: session.parentName,
+                    parentValidatedByReniec: true,
                     name: session.name,
                     chatHistory: '',
                     lastActiveDate: todayDateStr,
@@ -883,126 +936,44 @@ async function handleWebhook(req, res) {
             return sendOk(res, 'reset ok');
         }
 
-        // --- ESTADO 1: SOLICITAR DNI ---
+        // --- ESTADO 1: SOLICITAR DNI DEL PADRE O APODERADO ---
         if (session.state === 'START') {
-            // Si el mensaje inicial ya contiene un DNI de estudiante o solicitud de justificación
-            const detectedStudent = await buscarEstudianteEnBD(rawText);
-            if (detectedStudent) {
-                console.log(`🎯 Estudiante detectado en mensaje inicial: ${detectedStudent.studentName}`);
-                await sessionRef.set({
-                    state: 'CONFIRMING_JUSTIFICATION_STUDENT',
-                    targetStudentDni: detectedStudent.dni,
-                    targetStudentName: detectedStudent.studentName,
-                    targetStudentGrade: detectedStudent.grade,
-                    targetStudentSection: detectedStudent.section,
-                    lastActiveDate: todayDateStr,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                }, { merge: true });
-
-                const msj = `¡Hola! 🛡️ Soy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera.\n\nHe identificado a tu menor hijo(a):\n👤 *${detectedStudent.studentName}*\n🎓 *${detectedStudent.grade} "${detectedStudent.section}"*\n\n¿Deseas registrar una justificación de inasistencia para él/ella? (Responde con **Sí** o **No**)`;
-                await enviarWhatsAppMigo(fromPhone, msj);
-                return sendOk(res, 'student detected at start');
-            }
-
-            const welcomeMsg = "¡Hola! 🛡️ Soy *Genarito*, el Asistente Virtual de la I.E.E. Genaro Herrera.\n\nPara ayudarte con cualquier trámite o información, por favor bríndame tu número de **DNI** (o el DNI del estudiante):";
+            const welcomeMsg = "¡Hola! 🛡️ Soy *Genarito*, el Asistente Virtual de la I.E.E. Genaro Herrera.\n\nPara ayudarte con cualquier trámite o consulta, primero necesito validar tu identidad. Por favor, bríndame tu número de **DNI de padre o apoderado** (8 dígitos):";
             await enviarWhatsAppMigo(fromPhone, welcomeMsg);
             await sessionRef.set({ state: 'AWAITING_DNI', updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-            return sendOk(res, 'awaiting dni');
+            return sendOk(res, 'awaiting parent dni');
         }
 
-        // --- ESTADO 2: VALIDAR DNI CON ALUMNO / RENIEC ---
+        // --- ESTADO 2: VALIDAR DNI DE PADRE/APODERADO EXCLUSIVAMENTE CON RENIEC ---
         if (session.state === 'AWAITING_DNI') {
             const dniMatch = rawText.match(/\b\d{8}\b/);
             const dni = dniMatch ? dniMatch[0] : rawText.trim().replace(/\D/g, '');
 
             if (!dni || dni.length !== 8) {
-                if (input.includes('justif') || input.includes('falta')) {
-                    await sessionRef.set({ state: 'AWAITING_JUSTIFICATION_DNI', updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
-                    await enviarWhatsAppMigo(fromPhone, "Perfecto. 📝 Vamos a registrar una justificación.\n\nPor favor, bríndame el **DNI de 8 dígitos del estudiante**:");
-                    return sendOk(res, 'switch to justification');
-                }
-                if (input.includes('asist')) {
-                    await sessionRef.set({ state: 'AWAITING_ATTENDANCE_DNI', updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
-                    await enviarWhatsAppMigo(fromPhone, "Perfecto. 🛡️ Para consultar asistencia, por favor bríndame el **DNI de 8 dígitos del estudiante**:");
-                    return sendOk(res, 'switch to attendance');
-                }
-                if (input.includes('tercio') || input.includes('situacion') || input.includes('situación') || input.includes('recuperacion') || input.includes('recuperación') || input.includes('merito') || input.includes('mérito')) {
-                    await sessionRef.set({ state: 'AWAITING_ACADEMIC_PARENT_DNI', updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
-                    await enviarWhatsAppMigo(fromPhone, "🎓 Para consultar *Situación Final, Recuperación o Tercio Superior 2026*, es necesaria la solicitud previa del apoderado.\n\nPor favor, indícame tu número de **DNI de apoderado (8 dígitos)**:");
-                    return sendOk(res, 'switch to academic');
-                }
-
-                await enviarWhatsAppMigo(fromPhone, "⚠️ Por favor, indícame un número de **DNI de 8 dígitos** para poder identificarte o buscar al estudiante:");
-                return sendOk(res, 'invalid dni format');
+                await enviarWhatsAppMigo(fromPhone, "⚠️ Para continuar, primero necesito validar tu identidad como padre o apoderado. Por favor, indícame tu número de **DNI de padre o apoderado (8 dígitos)**:");
+                return sendOk(res, 'invalid parent dni format');
             }
 
-            // 1. Primero verificar si el DNI corresponde a un ESTUDIANTE del colegio en Firestore
-            const student = await buscarEstudianteEnBD(dni);
-            if (student) {
-                console.log(`🎓 DNI corresponde a estudiante: ${student.studentName}`);
-                await enviarMenuPrincipalMigo(fromPhone, `¡Hola! He identificado al estudiante *${student.studentName}* (${student.grade}° "${student.section}"). ✅\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
-
-                await sessionRef.set({
-                    state: 'VERIFIED',
-                    dni: dni,
-                    name: student.studentName,
-                    targetStudentDni: dni,
-                    targetStudentName: student.studentName,
-                    targetStudentGrade: student.grade,
-                    targetStudentSection: student.section,
-                    lastActiveDate: todayDateStr,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                });
-                return sendOk(res, 'student dni verified');
+            const validation = await validarDniApoderadoReniec(dni);
+            if (!validation.ok) {
+                await enviarWhatsAppMigo(fromPhone, "😔 No encontré ese DNI como padre o apoderado en RENIEC. Por seguridad, debes ingresar exclusivamente el **DNI del padre o apoderado** (8 dígitos), no el del estudiante.\n\nPor favor, verifícalo e ingrésalo nuevamente:");
+                return sendOk(res, 'parent dni not found in reniec');
             }
 
-            // 2. Si no es estudiante, consultar en RENIEC (Migo API) por el apoderado
-            let fullName = "";
-            try {
-                const dniRes = await fetch(`https://api.migo.pe/api/v2/dni/${dni}`, {
-                    method: 'GET',
-                    headers: { 
-                        'Authorization': `Bearer ${MIGO_DNI_TOKEN}`, 
-                        'Accept': 'application/json' 
-                    }
-                });
-                const dniData = await dniRes.json();
-                console.log("🔍 [API DNI RESPUESTA]:", JSON.stringify(dniData));
-                if (dniData.success && dniData.nombre) {
-                    fullName = dniData.nombre;
-                }
-            } catch (apiErr) {
-                console.error("⚠️ Error consultando API Migo DNI:", apiErr.message);
-            }
+            await enviarMenuPrincipalMigo(fromPhone, `¡Hola, Sr(a). *${validation.fullName}*! ✅ Identidad verificada en RENIEC.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
 
-            if (fullName) {
-                await enviarMenuPrincipalMigo(fromPhone, `¡Hola, Sr(a). *${fullName}*! ✅ Identidad verificada.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
+            await sessionRef.set({
+                state: 'VERIFIED',
+                dni: dni,
+                parentDni: dni,
+                parentName: validation.fullName,
+                parentValidatedByReniec: true,
+                name: validation.fullName,
+                lastActiveDate: todayDateStr,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            });
 
-                await sessionRef.set({
-                    state: 'VERIFIED',
-                    dni: dni,
-                    parentDni: dni,
-                    parentName: fullName,
-                    name: fullName,
-                    lastActiveDate: todayDateStr,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                });
-            } else {
-                // Fallback: Aceptar el DNI de 8 dígitos para no bloquear nunca al apoderado
-                await enviarMenuPrincipalMigo(fromPhone, `¡Hola! ✅ DNI *${dni}* registrado correctamente.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
-
-                await sessionRef.set({
-                    state: 'VERIFIED',
-                    dni: dni,
-                    parentDni: dni,
-                    parentName: 'Familia GH',
-                    name: 'Familia GH',
-                    lastActiveDate: todayDateStr,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                });
-            }
-
-            return sendOk(res, 'dni processed');
+            return sendOk(res, 'parent dni verified via reniec');
         }
 
         // --- ESTADO 3: ATENCIÓN AL USUARIO VERIFICADO ---
@@ -1021,8 +992,8 @@ async function handleWebhook(req, res) {
             const isAcademicOpt = ['opt_situacion', 'opt_tercio', 'opt_recuperacion', '1', '2', '3'].includes(optClean);
             const isAcademicQuery = isAcademicOpt || /\b(tercio|merito|mérito|puesto|promedio|situacion|situación|recuperacion|recuperación|promovido|repite|permanece|acta|boleta|academico|académico|orden de merito|orden de mérito)\b/i.test(input);
             if (isAcademicQuery) {
-                const hasParentDni = session.parentDni && /^\d{8}$/.test(session.parentDni) && session.parentDni !== session.targetStudentDni;
-                const verifiedParentDni = hasParentDni ? session.parentDni : ((session.dni && /^\d{8}$/.test(session.dni) && session.dni !== session.targetStudentDni) ? session.dni : null);
+                const hasParentDni = session.parentValidatedByReniec === true && session.parentDni && /^\d{8}$/.test(session.parentDni) && session.parentDni !== session.targetStudentDni;
+                const verifiedParentDni = hasParentDni ? session.parentDni : null;
 
                 if (!verifiedParentDni) {
                     await sessionRef.set({
@@ -1344,24 +1315,25 @@ async function handleWebhook(req, res) {
                 return sendOk(res, 'invalid academic parent dni');
             }
 
-            let parentName = session.parentName || session.name || 'Apoderado GH';
-            try {
-                const dniRes = await fetch(`https://api.migo.pe/api/v2/dni/${parentDni}`, {
-                    method: 'GET',
-                    headers: { 'Authorization': `Bearer ${MIGO_DNI_TOKEN}`, 'Accept': 'application/json' }
-                });
-                const dniData = await dniRes.json();
-                if (dniData.success && dniData.nombre) parentName = dniData.nombre;
-            } catch (e) {}
+            const validation = await validarDniApoderadoReniec(parentDni);
+            if (!validation.ok) {
+                await enviarWhatsAppMigo(fromPhone, "😔 No encontré ese DNI como padre o apoderado en RENIEC. Por seguridad, debes ingresar exclusivamente el **DNI del padre o apoderado** (8 dígitos), no el del estudiante.\n\nPor favor, verifícalo e ingrésalo nuevamente:");
+                return sendOk(res, 'academic parent dni not found in reniec');
+            }
+
+            const parentName = validation.fullName;
 
             await sessionRef.set({
                 state: 'AWAITING_ACADEMIC_STUDENT_DNI',
+                dni: parentDni,
                 parentDni,
                 parentName,
+                parentValidatedByReniec: true,
+                name: parentName,
                 academicTargetDni: null,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
-            await enviarWhatsAppMigo(fromPhone, `✅ Apoderado identificado: *${parentName}* (DNI *${parentDni}*).\n\nAhora por favor bríndame el **DNI (8 dígitos)** o **Código de Estudiante** que deseas consultar:`);
+            await enviarWhatsAppMigo(fromPhone, `✅ Apoderado identificado en RENIEC: *${parentName}* (DNI *${parentDni}*).\n\nAhora por favor bríndame el **DNI (8 dígitos)** o **Código de Estudiante** que deseas consultar:`);
             return sendOk(res, 'awaiting academic student dni');
         }
 
