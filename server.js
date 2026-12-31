@@ -103,6 +103,54 @@ async function enviarWhatsAppMigo(phone, message) {
     }
 }
 
+// Menú interactivo seleccionable (sendList) con fallback automático a menú numerado
+async function enviarMenuPrincipalMigo(phone, headerText) {
+    let cleanPhone = phone ? phone.toString().trim() : '';
+    if (!cleanPhone.endsWith('@lid')) {
+        cleanPhone = cleanPhone.replace(/\D/g, '');
+        if (cleanPhone.length === 9) cleanPhone = '51' + cleanPhone;
+    }
+
+    const rows = [
+        { title: 'Situación Final 2026', description: 'Promovido, recuperación, permanece o traslado (apoderado)', rowId: 'opt_situacion' },
+        { title: 'Tercio Superior 2026', description: 'Puesto y promedio oficial por grado (apoderado)', rowId: 'opt_tercio' },
+        { title: 'Recuperación Pedagógica', description: 'Ver áreas pendientes 2026 (apoderado)', rowId: 'opt_recuperacion' },
+        { title: 'Asistencia QR', description: 'Últimos registros o instalar App Alertas GH', rowId: 'opt_asistencia' },
+        { title: 'Registrar Justificación', description: 'Justificar inasistencia de estudiante', rowId: 'opt_justificacion' },
+        { title: 'Costos de Trámites', description: 'Tarifario oficial 2026', rowId: 'opt_tarifario' }
+    ];
+
+    try {
+        const response = await fetch(`https://chat.migo.pe/message/sendList/${MIGO_INSTANCE}`, {
+            method: 'POST',
+            headers: {
+                'apikey': MIGO_API_KEY,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                number: cleanPhone,
+                title: 'I.E.E. Genaro Herrera',
+                description: headerText,
+                buttonText: 'Seleccionar opción',
+                footerText: 'Asistente Virtual Genarito',
+                sections: [{ title: '¿En qué puedo ayudarte?', rows }]
+            })
+        });
+
+        const data = await response.json();
+        if (response.ok && !data.error) {
+            console.log('✅ Menú interactivo sendList enviado:', JSON.stringify(data));
+            return { success: true, data };
+        }
+        console.warn('⚠️ sendList no soportado o error, usando fallback numerado:', JSON.stringify(data));
+    } catch (e) {
+        console.warn('⚠️ Error en sendList, usando fallback numerado:', e.message);
+    }
+
+    const fallbackText = `${headerText}\n\nPor favor, responde con el *número* de la opción que deseas:\n\n*1.* 🎓 Situación Final 2026 _(apoderado)_\n*2.* 🏅 Tercio Superior 2026 _(apoderado)_\n*3.* 📚 Recuperación Pedagógica _(apoderado)_\n*4.* 🛡️ Reporte de Asistencia QR\n*5.* 📝 Registrar Justificación\n*6.* 📋 Costos de Trámites (Tarifario)`;
+    return await enviarWhatsAppMigo(phone, fallbackText);
+}
+
 // Registro en memoria de últimas peticiones para diagnóstico en tiempo real
 const requestLogs = [];
 
@@ -582,15 +630,29 @@ async function buscarEstudianteAcademico(rawInput) {
         const resolvedDni = (closure && closure.dni) ? closure.dni : candidate;
 
         // 2. Buscar en tercio_superior_2026 y academic_recovery y students en paralelo
-        const [tDoc, rDoc, sInfo] = await Promise.all([
+        const [tDoc, rDoc, sInfo, sParentDocs] = await Promise.all([
             db.collection('tercio_superior_2026').doc(resolvedDni).get(),
             db.collection('academic_recovery').doc(resolvedDni).get(),
-            resolvedDni.length === 8 ? buscarEstudianteEnBD(resolvedDni) : Promise.resolve(null)
+            resolvedDni.length === 8 ? buscarEstudianteEnBD(resolvedDni) : Promise.resolve(null),
+            resolvedDni.length === 8 ? db.collection('students').where('studentDni', '==', resolvedDni).get() : Promise.resolve(null)
         ]);
 
         if (tDoc.exists) tercio = { id: tDoc.id, ...tDoc.data() };
         if (rDoc.exists) recovery = { id: rDoc.id, ...rDoc.data() };
         if (sInfo) studentDoc = sInfo;
+
+        let mergedRaw = studentDoc && studentDoc.raw ? { ...studentDoc.raw } : null;
+        if (sParentDocs && !sParentDocs.empty) {
+            for (const pDoc of sParentDocs.docs) {
+                const pd = pDoc.data();
+                if (pd.role === 'parent' && pd.dni && /^\d{8}$/.test(String(pd.dni).trim())) {
+                    if (!mergedRaw) mergedRaw = {};
+                    if (!mergedRaw.parentDNI && !mergedRaw.parentDni) {
+                        mergedRaw.parentDNI = String(pd.dni).trim();
+                    }
+                }
+            }
+        }
 
         if (!closure && !tercio && !recovery) return null;
 
@@ -603,7 +665,7 @@ async function buscarEstudianteAcademico(rawInput) {
             closure,
             recovery,
             tercio,
-            studentRaw: studentDoc ? studentDoc.raw : null
+            studentRaw: mergedRaw
         };
     } catch (e) {
         console.error('Error en buscarEstudianteAcademico:', e.message);
@@ -707,9 +769,17 @@ async function handleWebhook(req, res) {
         else if (data.from) fromPhone = data.from;
         else if (body.sender) fromPhone = body.sender;
 
-        // Extraer texto del mensaje
+        // Extraer texto o selección interactiva del mensaje
         const msg = body.message || data.message || {};
-        let rawText = body.text || body.body || body.message || msg.conversation || 
+        const listReply = msg.listResponseMessage && (
+            (msg.listResponseMessage.singleSelectReply && msg.listResponseMessage.singleSelectReply.selectedRowId) ||
+            msg.listResponseMessage.title
+        );
+        const btnReply = msg.buttonsResponseMessage && (
+            msg.buttonsResponseMessage.selectedButtonId ||
+            msg.buttonsResponseMessage.selectedDisplayText
+        );
+        let rawText = listReply || btnReply || body.text || body.body || body.message || msg.conversation || 
                       (msg.extendedTextMessage && msg.extendedTextMessage.text) || 
                       (data.text) || "";
 
@@ -872,8 +942,7 @@ async function handleWebhook(req, res) {
             const student = await buscarEstudianteEnBD(dni);
             if (student) {
                 console.log(`🎓 DNI corresponde a estudiante: ${student.studentName}`);
-                const greetMsg = `¡Hola! He identificado al estudiante *${student.studentName}* (${student.grade}° "${student.section}"). ✅\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera.\n\n¿En qué puedo ayudarte hoy?\n• Registrar una *Justificación* (escribe *"justificar"*)\n• Consultar *Asistencia* (escribe *"asistencia"*)\n• Consultar *Situación Final, Recuperación o Tercio Superior 2026* (escribe *"situación"* o *"tercio"*)\n• Consultar *Tutores* o *Horarios* (ej: *"¿Quién es el tutor de ${student.grade}${student.section}?"*)\n• Consultar costos de trámites (escribe *"tarifario"*)`;
-                await enviarWhatsAppMigo(fromPhone, greetMsg);
+                await enviarMenuPrincipalMigo(fromPhone, `¡Hola! He identificado al estudiante *${student.studentName}* (${student.grade}° "${student.section}"). ✅\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
 
                 await sessionRef.set({
                     state: 'VERIFIED',
@@ -909,8 +978,7 @@ async function handleWebhook(req, res) {
             }
 
             if (fullName) {
-                const greetMsg = `¡Hola, Sr(a). *${fullName}*! ✅ Identidad verificada.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera.\n\n¿En qué puedo ayudarte hoy?\n• Registrar una *Justificación* (escribe *"justificar"*)\n• Consultar *Asistencia* (escribe *"asistencia"*)\n• Consultar *Situación Final, Recuperación o Tercio Superior 2026* (escribe *"situación"* o *"tercio"*)\n• Consultar *Tutores* o *Horarios* (ej: "¿Quién es el tutor de 1A?")\n• Consultar costos de trámites (escribe *"tarifario"*)`;
-                await enviarWhatsAppMigo(fromPhone, greetMsg);
+                await enviarMenuPrincipalMigo(fromPhone, `¡Hola, Sr(a). *${fullName}*! ✅ Identidad verificada.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
 
                 await sessionRef.set({
                     state: 'VERIFIED',
@@ -923,8 +991,7 @@ async function handleWebhook(req, res) {
                 });
             } else {
                 // Fallback: Aceptar el DNI de 8 dígitos para no bloquear nunca al apoderado
-                const greetMsg = `¡Hola! ✅ DNI *${dni}* registrado correctamente.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera.\n\n¿En qué puedo ayudarte hoy?\n• Registrar una *Justificación* (escribe *"justificar"*)\n• Consultar *Asistencia* (escribe *"asistencia"*)\n• Consultar *Situación Final, Recuperación o Tercio Superior 2026* (escribe *"situación"* o *"tercio"*)\n• Consultar *Tutores* o *Horarios* (ej: "¿Quién es el tutor de 1A?")\n• Consultar costos de trámites (escribe *"tarifario"*)`;
-                await enviarWhatsAppMigo(fromPhone, greetMsg);
+                await enviarMenuPrincipalMigo(fromPhone, `¡Hola! ✅ DNI *${dni}* registrado correctamente.\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué puedo ayudarte hoy?`);
 
                 await sessionRef.set({
                     state: 'VERIFIED',
@@ -944,15 +1011,17 @@ async function handleWebhook(req, res) {
         if (session.state === 'VERIFIED') {
             await refreshCacheIfNeeded();
 
-            const saludos = ['hola', 'buenos dias', 'buenos días', 'buenas', 'que tal', 'qué tal', 'buenas tardes', 'buenas noches', 'genarito', 'buen dia', 'buen día', 'ayuda', 'inicio'];
+            const saludos = ['hola', 'buenos dias', 'buenos días', 'buenas', 'que tal', 'qué tal', 'buenas tardes', 'buenas noches', 'genarito', 'buen dia', 'buen día', 'ayuda', 'inicio', 'menu', 'menú', 'opciones'];
             if (saludos.includes(input)) {
-                const saludoMsg = `¡Hola de nuevo, Sr(a). *${session.name || ''}*! ☀️\n\nSoy *Genarito*, el Asistente Virtual de la I.E.E. Genaro Herrera. ¿En qué le puedo ayudar hoy?\n\n• Consultar *Tutores* o *Horarios* (ej: *"¿Quién es el tutor de 1A?"*)\n• Registrar una *Justificación* (escribe *"justificar"*)\n• Consultar *Asistencia* (escribe *"asistencia"*)\n• Consultar *Situación Final, Recuperación o Tercio Superior 2026* (escribe *"situación"* o *"tercio"*)\n• Consultar costos de trámites (escribe *"tarifario"*)\n\n¿Qué información necesita?`;
-                await enviarWhatsAppMigo(fromPhone, saludoMsg);
+                await enviarMenuPrincipalMigo(fromPhone, `¡Hola de nuevo, Sr(a). *${session.name || ''}*! ☀️\n\nSoy *Genarito*, Asistente Virtual de la I.E.E. Genaro Herrera. Selecciona una opción para continuar:`);
                 return sendOk(res, 'saludo ok');
             }
 
+            const optClean = rawText.trim().toLowerCase();
+
             // Consulta Académica (Situación Final / Recuperación / Tercio Superior 2026) - Previa solicitud del apoderado
-            const isAcademicQuery = /\b(tercio|merito|mérito|puesto|promedio|situacion|situación|recuperacion|recuperación|promovido|repite|permanece|acta|boleta|academico|académico|orden de merito|orden de mérito)\b/i.test(input);
+            const isAcademicOpt = ['opt_situacion', 'opt_tercio', 'opt_recuperacion', '1', '2', '3'].includes(optClean);
+            const isAcademicQuery = isAcademicOpt || /\b(tercio|merito|mérito|puesto|promedio|situacion|situación|recuperacion|recuperación|promovido|repite|permanece|acta|boleta|academico|académico|orden de merito|orden de mérito)\b/i.test(input);
             if (isAcademicQuery) {
                 const hasParentDni = session.parentDni && /^\d{8}$/.test(session.parentDni) && session.parentDni !== session.targetStudentDni;
                 const verifiedParentDni = hasParentDni ? session.parentDni : ((session.dni && /^\d{8}$/.test(session.dni) && session.dni !== session.targetStudentDni) ? session.dni : null);
@@ -993,28 +1062,8 @@ async function handleWebhook(req, res) {
                 return sendOk(res, 'awaiting academic student dni');
             }
 
-            // Justificaciones
-            if (rawText.toLowerCase().includes('justificar') || rawText.toLowerCase().includes('justificación') || rawText.toLowerCase().includes('justificacion')) {
-                if (session.targetStudentDni && session.targetStudentName) {
-                    await sessionRef.set({ 
-                        state: 'AWAITING_JUSTIFICATION_DATE',
-                        updatedAt: admin.firestore.FieldValue.serverTimestamp() 
-                    }, { merge: true });
-                    const gradSec = (session.targetStudentGrade || session.targetStudentSection) ? ` (${session.targetStudentGrade}° "${session.targetStudentSection}")` : '';
-                    await enviarWhatsAppMigo(fromPhone, `Perfecto. 📝 Vamos a registrar la justificación de *${session.targetStudentName}*${gradSec}.\n\n¿Para qué fecha es la justificación? 📅\n\nResponde con **Hoy**, **Ayer** o escribe la fecha específica (ej: 24 de noviembre):`);
-                    return sendOk(res, 'justification date direct');
-                }
-
-                await sessionRef.set({ 
-                    state: 'AWAITING_JUSTIFICATION_DNI',
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp() 
-                }, { merge: true });
-                await enviarWhatsAppMigo(fromPhone, "Perfecto. 📝 Vamos a registrar una justificación.\n\nPor favor, bríndame el **DNI del estudiante** que deseas justificar:");
-                return sendOk(res, 'awaiting justification dni');
-            }
-
-            // Asistencia
-            if (rawText.toLowerCase().includes('asistencia') || rawText.toLowerCase().includes('asistio') || rawText.toLowerCase().includes('asistió')) {
+            // Asistencia (opt_asistencia / 4)
+            if (optClean === 'opt_asistencia' || optClean === '4' || rawText.toLowerCase().includes('asistencia') || rawText.toLowerCase().includes('asistio') || rawText.toLowerCase().includes('asistió')) {
                 if (session.targetStudentDni && session.targetStudentName) {
                     await sessionRef.set({ 
                         state: 'AWAITING_ATTENDANCE_OPTION',
@@ -1033,8 +1082,28 @@ async function handleWebhook(req, res) {
                 return sendOk(res, 'awaiting attendance dni');
             }
 
-            // Tarifario directo
-            if (input.includes('tarifario') || input.includes('costo') || input.includes('costos') || input.includes('precio') || input.includes('precios') || input.includes('tramite') || input.includes('trámite')) {
+            // Justificaciones (opt_justificacion / 5)
+            if (optClean === 'opt_justificacion' || optClean === '5' || rawText.toLowerCase().includes('justificar') || rawText.toLowerCase().includes('justificación') || rawText.toLowerCase().includes('justificacion')) {
+                if (session.targetStudentDni && session.targetStudentName) {
+                    await sessionRef.set({ 
+                        state: 'AWAITING_JUSTIFICATION_DATE',
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp() 
+                    }, { merge: true });
+                    const gradSec = (session.targetStudentGrade || session.targetStudentSection) ? ` (${session.targetStudentGrade}° "${session.targetStudentSection}")` : '';
+                    await enviarWhatsAppMigo(fromPhone, `Perfecto. 📝 Vamos a registrar la justificación de *${session.targetStudentName}*${gradSec}.\n\n¿Para qué fecha es la justificación? 📅\n\nResponde con **Hoy**, **Ayer** o escribe la fecha específica (ej: 24 de noviembre):`);
+                    return sendOk(res, 'justification date direct');
+                }
+
+                await sessionRef.set({ 
+                    state: 'AWAITING_JUSTIFICATION_DNI',
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp() 
+                }, { merge: true });
+                await enviarWhatsAppMigo(fromPhone, "Perfecto. 📝 Vamos a registrar una justificación.\n\nPor favor, bríndame el **DNI del estudiante** que deseas justificar:");
+                return sendOk(res, 'awaiting justification dni');
+            }
+
+            // Tarifario directo (opt_tarifario / 6)
+            if (optClean === 'opt_tarifario' || optClean === '6' || input.includes('tarifario') || input.includes('costo') || input.includes('costos') || input.includes('precio') || input.includes('precios') || input.includes('tramite') || input.includes('trámite')) {
                 let textFees = "📋 *TARIFARIO DE TRÁMITES INSTITUCIONALES (2026):*\n\n";
                 if (aiMemoryCache.feesList && aiMemoryCache.feesList.length > 0) {
                     aiMemoryCache.feesList.forEach(f => {
@@ -1043,61 +1112,27 @@ async function handleWebhook(req, res) {
                 } else {
                     textFees += "• Certificado de Estudios: S/ 10.00\n• Constancia de Matrícula: Gratuito\n• Traslado de Matrícula: S/ 15.00\n";
                 }
-                textFees += "\n¿Deseas ayuda con algún trámite específico?";
+                textFees += "\nEscribe *menú* para ver todas las opciones.";
                 await enviarWhatsAppMigo(fromPhone, textFees);
                 return sendOk(res, 'tarifario direct');
-            }
-
-            // Si el usuario escribe solo "tutor" o "tutores" sin grado
-            if (input === 'tutor' || input === 'tutores' || input === 'tutora' || input === 'quien es el tutor' || input === 'quién es el tutor') {
-                const listMsg = `🎓 *CONSULTA DE TUTORES 2026*\n\nPor favor, escribe el aula que deseas consultar. Por ejemplo:\n• *1A*, *2B*, *3C*, *4B*, *5A*\n\n¿De qué grado y sección necesitas el tutor?`;
-                await enviarWhatsAppMigo(fromPhone, listMsg);
-                return sendOk(res, 'ask grade for tutor');
-            }
-
-            // Consulta directa de Grado y Sección (ej: "4B", "tutor de 4B", "4 b", "horario de 4B")
-            const matchGrade = input.match(/(?:tutor(?:a)?\s*(?:de)?\s*)?([1-5])\s*(?:grado|°|º|\/)?\s*([a-g])\b/i);
-            if (matchGrade) {
-                const gradeNum = matchGrade[1];
-                const sec = matchGrade[2].toUpperCase();
-                const foundTutor = aiMemoryCache.staffList.find(t => String(t.grade).trim() === gradeNum && String(t.section).trim().toUpperCase() === sec);
-                
-                let answer = `🎓 *Información de ${gradeNum}° "${sec}" (IEE Genaro Herrera):*\n\n`;
-                if (foundTutor) {
-                    answer += `👤 *Tutor(a):* ${foundTutor.teacherName}\n📞 *Teléfono:* ${foundTutor.phone || 'No registrado'}\n\n`;
-                }
-
-                const courses = aiMemoryCache.schedulesList.filter(s => String(s.grade).trim() === gradeNum && String(s.section).trim().toUpperCase() === sec);
-                if (courses.length > 0) {
-                    answer += `📚 *Docentes del Aula:*\n`;
-                    courses.slice(0, 10).forEach(c => {
-                        answer += `• *${c.subject}*: ${c.teacherName}\n`;
-                    });
-                }
-                answer += `\n¿Deseas consultar otro grado o registrar una justificación?`;
-                await enviarWhatsAppMigo(fromPhone, answer);
-                return sendOk(res, 'grade direct info');
             }
 
             // Consulta con Gemini AI
             let responseAI = "";
             const prompt = `
                 Eres *Genarito*, el Asistente Virtual oficial de la I.E.E. Genaro Herrera (IEE G.H.).
-                Tu objetivo es ayudar a padres y alumnos con información exacta sobre horarios, docentes y trámites.
+                Tu objetivo es ayudar a padres y alumnos con trámites, asistencia, justificaciones, situación final, recuperación y Tercio Superior 2026.
                 ESTÁS HABLANDO CON: ${session.name} (DNI ${session.dni}).
                 
                 CONOCIMIENTO DISPONIBLE:
                 ${aiMemoryCache.compiledContext}
                 
                 REGLAS CRÍTICAS DE PRECISIÓN:
-                1. NUNCA adivines un profesor, curso o tutor. Usa ÚNICAMENTE la base de datos entregada arriba.
-                2. Si te preguntan "¿Quién le enseña Sociales a mi hijo?" debes responder SIEMPRE preguntando: "¿De qué grado y sección, por favor?".
-                3. Si te preguntan por "Certificados de Estudios", debes responder SIEMPRE preguntando: "¿De qué años necesitas el certificado?".
-                4. Responde de forma cordial, paciente e inteligente. Tienes historial de conversación.
-                5. IMPORTANTE: Si el usuario quiere JUSTIFICAR una falta, instrúyele que escriba la palabra "justificar".
-                6. IMPORTANTE: Si el usuario quiere saber la ASISTENCIA, instrúyele que escriba la palabra "asistencia".
-                7. IMPORTANTE: Si el usuario pregunta por notas finales, situación final, recuperación pedagógica, promovidos o Tercio Superior, instrúyele que escriba la palabra "situación" o "tercio" (previa solicitud del apoderado).
-                8. FALLBACK: Si no sabes algo no listado, responde EXACTAMENTE: "No tengo esa información, pero daré aviso a mis colaboradores para su implementación."
+                1. Ya NO se brindan consultas de tutores, horarios ni docentes de aula por cierre de año escolar.
+                2. Si te preguntan por "Certificados de Estudios", debes responder SIEMPRE preguntando: "¿De qué años necesitas el certificado?".
+                3. Responde de forma cordial, paciente e inteligente. Tienes historial de conversación.
+                4. Si el usuario quiere JUSTIFICAR una falta, consultar ASISTENCIA, o consultar SITUACIÓN FINAL / RECUPERACIÓN / TERCIO SUPERIOR 2026, indícale que escriba *menú* para seleccionar la opción correspondiente.
+                5. FALLBACK: Si no sabes algo no listado, responde EXACTAMENTE: "No tengo esa información, pero daré aviso a mis colaboradores para su implementación."
                 
                 HISTORIAL RECIENTE DE LA CONVERSACIÓN:
                 ${session.chatHistory || "No hay mensajes anteriores."}
@@ -1127,9 +1162,10 @@ async function handleWebhook(req, res) {
                 }
             }
 
-            // Fallback inteligente si no hay respuesta de Gemini
+            // Fallback inteligente si no hay respuesta de Gemini: enviar menú seleccionable
             if (!responseAI) {
-                responseAI = `Hola, Sr(a). *${session.name || ''}*. Puedo ayudarte con las siguientes consultas del colegio:\n\n• *Tutores y Horarios*: Escribe por ejemplo *"¿Quién es el tutor de 1A?"* o *"horario de 2B"*\n• *Justificaciones*: Escribe *"justificar"*\n• *Asistencia*: Escribe *"asistencia"*\n• *Situación Final / Tercio Superior 2026*: Escribe *"situación"* o *"tercio"*\n• *Costos de Trámites*: Escribe *"tarifario"*\n\n¿De qué grado o trámite deseas consultar?`;
+                await enviarMenuPrincipalMigo(fromPhone, `Hola, Sr(a). *${session.name || ''}*. Selecciona una opción para continuar:`);
+                return sendOk(res, 'fallback menu sent');
             }
 
             let newHistory = (session.chatHistory || "") + `\nUsuario: ${rawText}\nBot: ${responseAI}\n`;
@@ -1417,13 +1453,7 @@ async function handleWebhook(req, res) {
                     return sendOk(res, 'academic record missing');
                 }
 
-                const authCheck = validarApoderadoYSolicitud(fromPhone, session.parentDni || session.dni, studentTarget);
-                if (!authCheck.ok) {
-                    await sessionRef.set({ state: 'VERIFIED' }, { merge: true });
-                    await enviarWhatsAppMigo(fromPhone, `⚠️ *Acceso Denegado:* ${authCheck.reason}\n\nPor privacidad de los estudiantes, esta información solo puede ser entregada al apoderado titular registrado.`);
-                    return sendOk(res, 'academic parent mismatch');
-                }
-
+                // Sin bloqueo estricto de número/DNI previo: basta con haber ingresado DNI de apoderado y confirmar solicitud
                 const reportMsg = formatearReporteAcademico(studentTarget);
                 try {
                     await db.collection('academic_queries_log').add({
